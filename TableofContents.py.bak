@@ -1,0 +1,789 @@
+"""
+Edison Engineers Table of Contents Updater
+
+This program automatically updates the Table of Contents for a set of project specifications.
+It processes Word documents and optionally includes drawings from a PDF file.
+"""
+
+import os
+import re
+import time
+import tkinter as tk
+import logging
+import tempfile
+import shutil
+from tkinter import ttk, filedialog, scrolledtext, messagebox
+import subprocess
+from pathlib import Path
+from typing import Dict, List, Tuple, Optional, Any, Union
+from threading import Thread
+from queue import Queue
+import json
+from docx import Document
+import win32com.client
+import pythoncom
+import PyPDF2
+
+# Constants
+APP_TITLE = "Edison Engineers Table of Contents Updater V1.0"
+CONFIG_FILE = Path.home() / "toc_updater_config.json"
+DEFAULT_WINDOW_WIDTH = 800
+DEFAULT_WINDOW_HEIGHT = 600
+
+# Regex patterns (compiled once for better performance)
+SPEC_FILE_PATTERN = re.compile(r"(?:[A-Za-z0-9]+[.\d+]*)?\.?BDS\.(\d{2}) (\d{2} \d{2}) (.+)\.docx")
+DRAWING_PATTERN = re.compile(r"(D-\d{2})\s+(.+)")
+
+# NMS Division Mapping
+NMS_DIVISIONS = {
+    "00": "BID DOCUMENTS",
+    "01": "GENERAL REQUIREMENTS",
+    "02": "EXISTING CONDITIONS",
+    "03": "CONCRETE",
+    "04": "MASONRY",
+    "05": "METALS",
+    "06": "WOOD, PLASTICS, AND COMPOSITES",
+    "07": "THERMAL AND MOISTURE PROTECTION",
+    "08": "OPENINGS",
+    "09": "FINISHES",
+    "10": "SPECIALTIES",
+    "11": "EQUIPMENT",
+    "12": "FURNISHINGS",
+    "13": "SPECIAL CONSTRUCTION",
+    "14": "CONVEYING EQUIPMENT",
+    "21": "FIRE SUPPRESSION",
+    "22": "PLUMBING",
+    "23": "HEATING, VENTILATING, AND AIR CONDITIONING (HVAC)",
+    "25": "INTEGRATED AUTOMATION",
+    "26": "ELECTRICAL",
+    "27": "COMMUNICATIONS",
+    "28": "ELECTRONIC SAFETY AND SECURITY",
+    "31": "EARTHWORK",
+    "32": "EXTERIOR IMPROVEMENTS",
+    "33": "UTILITIES",
+    "34": "TRANSPORTATION",
+}
+
+# Invalid keywords for drawing titles
+INVALID_DRAWING_KEYWORDS = {"NTS", "SCALE", "OPTIONAL", "COMPACT GRANULAR BASE"}
+
+# Words that shouldn't be capitalized in titles (unless at the start)
+LOWERCASE_WORDS = {'and', 'or', 'the', 'to', 'at', 'in', 'of', 'with', 'by'}
+
+
+class Logger:
+    """Custom logger that outputs to both a ScrolledText widget and a log file."""
+    
+    def __init__(self, text_widget: scrolledtext.ScrolledText):
+        """Initialize the logger with a text widget for display.
+        
+        Args:
+            text_widget: The ScrolledText widget to display log messages
+        """
+        self.text_widget = text_widget
+        self.log_file = Path("toc_updater.log")
+        
+        # Configure logging
+        logging.basicConfig(
+            level=logging.INFO,
+            format="%(asctime)s - %(levelname)s - %(message)s",
+            handlers=[
+                logging.FileHandler(self.log_file),
+                logging.StreamHandler()
+            ]
+        )
+        self.logger = logging.getLogger("TOCUpdater")
+    
+    def clear(self) -> None:
+        """Clear the text widget."""
+        self.text_widget.delete(1.0, tk.END)
+    
+    def log(self, message: str, level: str = "INFO", show_in_gui: bool = True) -> None:
+        """Log a message to both the text widget and log file.
+        
+        Args:
+            message: The message to log
+            level: The logging level (INFO, WARNING, ERROR)
+            show_in_gui: Whether to show the message in the GUI (default: True)
+        """
+        # Add to text widget if show_in_gui is True
+        if show_in_gui:
+            if level == "ERROR":
+                self.text_widget.insert(tk.END, f"❌ {message}\n")
+            elif level == "WARNING":
+                self.text_widget.insert(tk.END, f"⚠️ {message}\n")
+            elif level == "SUCCESS":
+                self.text_widget.insert(tk.END, f"✅ {message}\n")
+            else:
+                self.text_widget.insert(tk.END, f"{message}\n")
+            
+            self.text_widget.see(tk.END)
+        
+        # Always log to file
+        if level == "ERROR":
+            self.logger.error(message)
+        elif level == "WARNING":
+            self.logger.warning(message)
+        elif level == "SUCCESS":
+            self.logger.info(f"SUCCESS: {message}")
+        else:
+            self.logger.info(message)
+
+
+class ConfigManager:
+    """Manages application configuration and persistence."""
+    
+    def __init__(self, config_file: Path):
+        """Initialize the configuration manager.
+        
+        Args:
+            config_file: Path to the configuration file
+        """
+        self.config_file = config_file
+        self.config = self._load_config()
+    
+    def _load_config(self) -> Dict[str, Any]:
+        """Load configuration from file or create default.
+        
+        Returns:
+            Dictionary containing configuration values
+        """
+        if self.config_file.exists():
+            try:
+                with open(self.config_file, 'r') as f:
+                    return json.load(f)
+            except Exception as e:
+                print(f"Error loading config: {e}")
+                return self._default_config()
+        else:
+            return self._default_config()
+    
+    def _default_config(self) -> Dict[str, Any]:
+        """Create default configuration.
+        
+        Returns:
+            Dictionary containing default configuration values
+        """
+        return {
+            "recent_spec_folders": [],
+            "recent_toc_files": [],
+            "recent_drawing_files": [],
+            "window_width": DEFAULT_WINDOW_WIDTH,
+            "window_height": DEFAULT_WINDOW_HEIGHT
+        }
+    
+    def save_config(self) -> None:
+        """Save configuration to file."""
+        try:
+            with open(self.config_file, 'w') as f:
+                json.dump(self.config, f, indent=2)
+        except Exception as e:
+            print(f"Error saving config: {e}")
+    
+    def add_recent_item(self, key: str, value: str, max_items: int = 5) -> None:
+        """Add an item to a recent items list.
+        
+        Args:
+            key: The config key for the recent items list
+            value: The value to add
+            max_items: Maximum number of items to keep
+        """
+        if key not in self.config:
+            self.config[key] = []
+        
+        # Remove if already exists (to move to front)
+        if value in self.config[key]:
+            self.config[key].remove(value)
+        
+        # Add to front
+        self.config[key].insert(0, value)
+        
+        # Trim list
+        self.config[key] = self.config[key][:max_items]
+        
+        # Save changes
+        self.save_config()
+
+
+class InfoDialog:
+    """Dialog showing information about the application."""
+    
+    def __init__(self):
+        """Initialize the information dialog."""
+        self.dialog = tk.Tk()
+        self.dialog.title(APP_TITLE)
+        self.dialog.geometry("500x300")
+        
+        info_text = """This program will automatically update the Table of Contents for a set of project specifications. Below is a summary of how it works:
+
+1) Select the folder that contains the specifications
+2) Select the Table of Contents Word file to update
+3) Optionally select a drawings PDF file to include in the TOC
+4) Click "Update TOC" to begin the process"""
+
+        contact_text = "Please contact ctrento@edisonengineers.ca if there are any bugs or suggested improvements."
+        
+        # Add main text
+        main_label = ttk.Label(self.dialog, text=info_text, wraplength=450, justify="left")
+        main_label.pack(padx=20, pady=(20,10))
+        
+        # Add contact text in bold
+        contact_label = ttk.Label(self.dialog, text=contact_text, wraplength=450, justify="left", font=("TkDefaultFont", 9, "bold"))
+        contact_label.pack(padx=20, pady=(0,20))
+        
+        # Add OK and Cancel buttons
+        button_frame = ttk.Frame(self.dialog)
+        button_frame.pack(pady=(0,20))
+        
+        ttk.Button(button_frame, text="OK", command=self.ok_clicked).pack(side="left", padx=5)
+        ttk.Button(button_frame, text="Cancel", command=self.cancel_clicked).pack(side="left")
+        
+        # Center the dialog
+        self.center_window()
+        
+        self.result = False
+    
+    def center_window(self) -> None:
+        """Center the dialog on screen."""
+        self.dialog.update_idletasks()
+        width = self.dialog.winfo_width()
+        height = self.dialog.winfo_height()
+        x = (self.dialog.winfo_screenwidth() // 2) - (width // 2)
+        y = (self.dialog.winfo_screenheight() // 2) - (height // 2)
+        self.dialog.geometry(f"{width}x{height}+{x}+{y}")
+    
+    def ok_clicked(self) -> None:
+        """Handle OK button click."""
+        self.result = True
+        self.dialog.quit()
+    
+    def cancel_clicked(self) -> None:
+        """Handle Cancel button click."""
+        self.result = False
+        self.dialog.quit()
+    
+    def show(self) -> bool:
+        """Show the dialog and return the result.
+        
+        Returns:
+            True if OK was clicked, False otherwise
+        """
+        self.dialog.mainloop()
+        self.dialog.destroy()
+        return self.result
+
+
+class WordProcessor:
+    """Handles interactions with Microsoft Word documents."""
+    
+    @staticmethod
+    def get_page_counts(files: List[str], progress_callback: callable = None) -> Dict[str, Union[int, str]]:
+        """Get page counts for multiple files.
+        
+        Args:
+            files: List of file paths to process
+            progress_callback: Callback function for progress updates
+            
+        Returns:
+            Dictionary mapping file paths to page counts
+        """
+        results = {}
+        total_files = len(files)
+        
+        # Process files in batches to improve performance
+        batch_size = 10  # Process 10 files per Word instance
+        
+        # Split files into batches
+        file_batches = [files[i:i + batch_size] for i in range(0, len(files), batch_size)]
+        
+        # Process each batch in a separate thread
+        for batch_index, batch_files in enumerate(file_batches):
+            try:
+                # Process batch in a separate thread with timeout
+                import threading
+                from functools import partial
+                
+                def process_batch(batch_files, batch_results, start_index):
+                    word_app = None
+                    temp_dir = None
+                    try:
+                        # Create a temporary directory for local copies
+                        temp_dir = tempfile.mkdtemp(prefix="toc_updater_")
+                        if progress_callback:
+                            progress_callback(f"Created temporary directory for batch {batch_index + 1}", "INFO", False)  # Hide from GUI
+                        
+                        # Initialize COM in this thread
+                        pythoncom.CoInitialize()
+                        
+                        # Create a Word application instance for this batch
+                        try:
+                            word_app = win32com.client.DispatchEx("Word.Application")
+                            word_app.Visible = False
+                        except Exception as word_error:
+                            if progress_callback:
+                                progress_callback(f"Error creating Word application: {str(word_error)}", "ERROR")
+                            # Set all files in batch to XX
+                            for file_path in batch_files:
+                                batch_results[file_path] = "XX"
+                            return
+                        
+                        # Process each file in the batch with the same Word instance
+                        for i, file_path in enumerate(batch_files):
+                            file_index = start_index + i
+                            doc = None
+                            try:
+                                # Update status
+                                if progress_callback:
+                                    progress_callback(f"Processing ({file_index + 1}/{total_files}): {Path(file_path).name}", "INFO")
+                                
+                                # Create a local copy of the file
+                                file_name = Path(file_path).name
+                                local_copy_path = os.path.join(temp_dir, file_name)
+                                
+                                try:
+                                    shutil.copy2(file_path, local_copy_path)
+                                    if progress_callback:
+                                        progress_callback(f"Created local copy of {file_name}", "INFO", False)  # Hide from GUI
+                                except Exception as copy_error:
+                                    if progress_callback:
+                                        progress_callback(f"Error creating local copy of {file_name}: {str(copy_error)}", "ERROR")
+                                    batch_results[file_path] = "XX"
+                                    continue
+                                
+                                # Open document and get page count (using the local copy)
+                                try:
+                                    doc = word_app.Documents.Open(os.path.abspath(local_copy_path))
+                                except Exception as open_error:
+                                    if progress_callback:
+                                        progress_callback(f"Error opening document {file_name}: {str(open_error)}", "ERROR")
+                                    batch_results[file_path] = "XX"
+                                    continue
+                                
+                                # Try to set document properties, but continue if they fail
+                                try:
+                                    doc.TrackRevisions = False
+                                except Exception as prop_error:
+                                    if progress_callback:
+                                        progress_callback(f"Warning: Could not set TrackRevisions for {file_name}: {str(prop_error)}", "WARNING", False)
+                                
+                                try:
+                                    doc.ShowRevisions = False
+                                except Exception as prop_error:
+                                    if progress_callback:
+                                        progress_callback(f"Warning: Could not set ShowRevisions for {file_name}: {str(prop_error)}", "WARNING", False)
+                                
+                                try:
+                                    doc.PrintRevisions = False
+                                except Exception as prop_error:
+                                    if progress_callback:
+                                        progress_callback(f"Warning: Could not set PrintRevisions for {file_name}: {str(prop_error)}", "WARNING", False)
+                                
+                                try:
+                                    doc.Repaginate()
+                                except Exception as prop_error:
+                                    if progress_callback:
+                                        progress_callback(f"Warning: Could not repaginate {file_name}: {str(prop_error)}", "WARNING", False)
+                                
+                                # Get page count
+                                try:
+                                    page_count = doc.ComputeStatistics(2)  # wdStatisticPages = 2
+                                    batch_results[file_path] = page_count  # Map result to original file path
+                                    
+                                    # Log success
+                                    if progress_callback:
+                                        progress_callback(f"{Path(file_path).name}: {page_count} pages", "SUCCESS")
+                                except Exception as stat_error:
+                                    if progress_callback:
+                                        progress_callback(f"Error computing statistics for {file_name}: {str(stat_error)}", "ERROR")
+                                    batch_results[file_path] = "XX"
+                                
+                                # Close document
+                                try:
+                                    if doc:
+                                        doc.Close(SaveChanges=False)
+                                except Exception as close_error:
+                                    if progress_callback:
+                                        progress_callback(f"Warning: Could not close document {file_name}: {str(close_error)}", "WARNING", False)
+                                
+                                # Short sleep between files
+                                time.sleep(0.1)
+                            except Exception as e:
+                                batch_results[file_path] = "XX"
+                                if progress_callback:
+                                    progress_callback(f"Error processing {Path(file_path).name}: {str(e)}", "ERROR")
+                                # Try to close the document if it's open
+                                try:
+                                    if doc:
+                                        doc.Close(SaveChanges=False)
+                                except:
+                                    pass
+                    except Exception as e:
+                        # Set all files in batch to XX if there's an error initializing Word
+                        for file_path in batch_files:
+                            if file_path not in batch_results:
+                                batch_results[file_path] = "XX"
+                        if progress_callback:
+                            progress_callback(f"Error initializing Word for batch {batch_index + 1}: {str(e)}", "ERROR")
+                    finally:
+                        # Clean up Word and COM
+                        try:
+                            if word_app:
+                                word_app.Quit()
+                        except Exception as quit_error:
+                            if progress_callback:
+                                progress_callback(f"Warning: Could not quit Word application: {str(quit_error)}", "WARNING", False)
+                        
+                        # Clean up temporary directory
+                        try:
+                            if temp_dir and os.path.exists(temp_dir):
+                                shutil.rmtree(temp_dir)
+                                if progress_callback:
+                                    progress_callback(f"Cleaned up temporary directory for batch {batch_index + 1}", "INFO", False)  # Hide from GUI
+                        except Exception as cleanup_error:
+                            if progress_callback:
+                                progress_callback(f"Error cleaning up temporary directory: {str(cleanup_error)}", "WARNING")
+                        
+                        try:
+                            pythoncom.CoUninitialize()
+                        except:
+                            pass
+                
+                # Start batch processing thread
+                batch_results = {}
+                start_index = batch_index * batch_size
+                batch_thread = threading.Thread(
+                    target=partial(process_batch, batch_files, batch_results, start_index)
+                )
+                batch_thread.daemon = True
+                batch_thread.start()
+                batch_thread.join(timeout=30)  # Longer timeout for batch processing
+                
+                # Update results with batch results
+                results.update(batch_results)
+                
+                # If any files weren't processed, mark them as XX
+                for file_path in batch_files:
+                    if file_path not in batch_results:
+                        results[file_path] = "XX"
+                        if progress_callback:
+                            progress_callback(f"Timeout processing {Path(file_path).name} - skipping", "WARNING")
+                
+            except Exception as e:
+                # Mark all files in batch as XX if there's an error
+                for file_path in batch_files:
+                    results[file_path] = "XX"
+                if progress_callback:
+                    progress_callback(f"Error processing batch {batch_index + 1}: {str(e)}", "ERROR")
+        
+        return results
+    
+    @staticmethod
+    def is_file_open_in_word(file_path: str) -> Tuple[bool, Any]:
+        """Check if a file is open in Word.
+        
+        Args:
+            file_path: Path to the file to check
+            
+        Returns:
+            Tuple of (is_open, word_app)
+        """
+        word_app = None
+        try:
+            # Initialize COM
+            pythoncom.CoInitialize()
+            
+            # Create a new Word application instance instead of trying to get an existing one
+            word_app = win32com.client.DispatchEx("Word.Application")
+            word_app.Visible = False
+            
+            # Check if the file is already open in this instance
+            for i in range(word_app.Documents.Count):
+                if os.path.abspath(word_app.Documents.Item(i+1).FullName) == os.path.abspath(file_path):
+                    return True, word_app
+                
+            # If we get here, the file is not open in this Word instance
+            return False, word_app
+        except Exception as e:
+            print(f"Error checking if file is open: {str(e)}")
+            return False, None
+        finally:
+            # Clean up Word and COM resources if no file was found open
+            if word_app and not word_app.Documents.Count:
+                try:
+                    word_app.Quit()
+                except:
+                    pass
+            pythoncom.CoUninitialize()
+    
+    @staticmethod
+    def close_word_file(file_path: str) -> bool:
+        """Close a specific file in Word.
+        
+        Args:
+            file_path: Path to the file to close
+            
+        Returns:
+            True if file was closed, False otherwise
+        """
+        word_app = None
+        try:
+            # Initialize COM
+            pythoncom.CoInitialize()
+            
+            # Create a Word application instance
+            word_app = win32com.client.DispatchEx("Word.Application")
+            word_app.Visible = False
+            
+            # Check if the file is open in this instance
+            file_found = False
+            for i in range(word_app.Documents.Count):
+                doc = word_app.Documents.Item(i+1)
+                if os.path.abspath(doc.FullName) == os.path.abspath(file_path):
+                    doc.Close(SaveChanges=False)
+                    file_found = True
+                    return True
+            
+            # If we didn't find the file, return False
+            return file_found
+        except Exception as e:
+            print(f"Error closing Word file: {str(e)}")
+            return False
+        finally:
+            # Clean up Word and COM resources
+            if word_app:
+                try:
+                    word_app.Quit()
+                except:
+                    pass
+            pythoncom.CoUninitialize()
+    
+    @staticmethod
+    def open_file(file_path: str) -> bool:
+        """Open a file with the default application.
+        
+        Args:
+            file_path: Path to the file to open
+            
+        Returns:
+            True if successful, False otherwise
+        """
+        try:
+            if os.name == 'nt':  # Windows
+                os.startfile(file_path)
+            else:  # macOS and Linux
+                subprocess.run(['open' if os.name == 'darwin' else 'xdg-open', file_path])
+            return True
+        except Exception as e:
+            print(f"Could not open file: {str(e)}")
+            return False
+
+
+class PDFProcessor:
+    """Handles PDF file processing."""
+    
+    @staticmethod
+    def extract_drawing_titles(pdf_path: str) -> List[Tuple[str, str]]:
+        """Extract drawing titles from a PDF file.
+        
+        Args:
+            pdf_path: Path to the PDF file
+            
+        Returns:
+            List of tuples containing (sheet_number, title)
+        """
+        drawings = []
+        try:
+            with open(pdf_path, "rb") as pdf_file:
+                reader = PyPDF2.PdfReader(pdf_file)
+                text = "\n".join([page.extract_text() for page in reader.pages if page.extract_text()])
+                matches = DRAWING_PATTERN.findall(text)
+
+                if matches:
+                    drawings = [(sheet.strip(), title.strip()) for sheet, title in matches]
+
+            unique_drawings = {}
+            for num, title in drawings:
+                if num not in unique_drawings and not any(word in title.upper() for word in INVALID_DRAWING_KEYWORDS):
+                    # Convert to title case, handling special cases
+                    title_words = title.lower().split()
+                    formatted_title = []
+                    for i, word in enumerate(title_words):
+                        # Don't capitalize certain words unless they're at the start
+                        if i > 0 and word in LOWERCASE_WORDS:
+                            formatted_title.append(word)
+                        else:
+                            formatted_title.append(word.capitalize())
+                    unique_drawings[num] = ' '.join(formatted_title)
+
+            return list(unique_drawings.items())
+        except Exception as e:
+            print(f"Error extracting drawing titles: {str(e)}")
+            return []
+
+
+class TOCUpdaterWorker:
+    """Worker class that handles the TOC update process in a separate thread."""
+    
+    def __init__(self, spec_folder: str, toc_file: str, drawing_file: str, 
+                 message_queue: Queue, progress_queue: Queue):
+        """Initialize the worker.
+        
+        Args:
+            spec_folder: Path to the folder containing specification files
+            toc_file: Path to the Table of Contents file
+            drawing_file: Path to the drawings PDF file (optional)
+            message_queue: Queue for logging messages
+            progress_queue: Queue for progress updates
+        """
+        self.spec_folder = spec_folder
+        self.toc_file = toc_file
+        self.drawing_file = drawing_file
+        self.message_queue = message_queue
+        self.progress_queue = progress_queue
+    
+    def log(self, message: str, level: str = "INFO", show_in_gui: bool = True) -> None:
+        """Send a log message to the main thread.
+        
+        Args:
+            message: The message to log
+            level: The logging level
+            show_in_gui: Whether to show the message in the GUI (default: True)
+        """
+        self.message_queue.put((message, level, show_in_gui))
+    
+    def update_progress(self, value: float) -> None:
+        """Send a progress update to the main thread.
+        
+        Args:
+            value: Progress value (0-100)
+        """
+        self.progress_queue.put(value)
+    
+    def run(self) -> None:
+        """Run the TOC update process."""
+        temp_dir = None
+        try:
+            # Create a temporary directory for local copies
+            temp_dir = tempfile.mkdtemp(prefix="toc_updater_main_")
+            self.log(f"Created temporary directory for processing", "INFO", False)  # Hide from GUI
+            
+            # Get spec files
+            spec_files = [f for f in os.listdir(self.spec_folder) if f.endswith(".docx")]
+            total_files = len(spec_files)
+            
+            # Process specifications
+            spec_sections = []
+            for i, file in enumerate(spec_files, 1):
+                match = SPEC_FILE_PATTERN.match(file)
+                if match:
+                    division_code, section_number, title = match.groups()
+
+                    if division_code == "00" and section_number < "21 13":
+                        self.log(f"Skipping: {file} (Before 00 21 13)", "WARNING")
+                        continue
+
+                    doc_path = os.path.join(self.spec_folder, file)
+                    spec_sections.append((division_code, section_number, title, doc_path))
+                
+                # Update progress
+                progress = (i / total_files) * 40  # Use 40% for initial spec processing
+                self.update_progress(progress)
+
+            # Get page counts for all files at once
+            self.log("\n📄 Getting page counts...", "INFO")
+            
+            def progress_callback(message, level, show_in_gui=True):
+                self.log(message, level, show_in_gui)
+                
+            page_counts = WordProcessor.get_page_counts(
+                [section[3] for section in spec_sections],
+                progress_callback
+            )
+            
+            # Update progress after page count
+            self.update_progress(80)
+            
+            # Update spec sections with page counts
+            spec_sections = [(div, sec, title, page_counts[path]) 
+                           for (div, sec, title, path) in spec_sections]
+
+            # Process drawings if selected
+            drawings = []
+            if self.drawing_file:
+                self.log("\nProcessing drawings...", "INFO")
+                drawings = PDFProcessor.extract_drawing_titles(self.drawing_file)
+                self.update_progress(90)
+
+            # Update TOC
+            self.log("\nUpdating Table of Contents...", "INFO")
+            
+            # Create a local copy of the TOC file
+            toc_filename = Path(self.toc_file).name
+            local_toc_path = os.path.join(temp_dir, toc_filename)
+            
+            try:
+                shutil.copy2(self.toc_file, local_toc_path)
+                self.log(f"Created local copy of TOC file", "INFO", False)  # Hide from GUI
+            except Exception as copy_error:
+                self.log(f"Error creating local copy of TOC file: {str(copy_error)}", "ERROR")
+                raise copy_error
+            
+            # Load the local copy of the TOC Word document
+            doc = Document(local_toc_path)
+            
+            # Ensure there's at least one table
+            if not doc.tables:
+                self.log("No table found in the TOC document", "ERROR")
+                return
+                
+            toc_table = doc.tables[0]
+
+            # Remove all rows except the header
+            while len(toc_table.rows) > 1:
+                toc_table._element.remove(toc_table.rows[1]._element)
+
+            # Right-align the entire Pages column
+            def right_align_cell(cell):
+                cell.paragraphs[0].alignment = 2  # Right align
+                # Set paragraph properties for right alignment
+                paragraph_format = cell.paragraphs[0].paragraph_format
+                paragraph_format.alignment = 2  # WD_ALIGN_PARAGRAPH.RIGHT
+                # Ensure there's no indent
+                paragraph_format.left_indent = 0
+                paragraph_format.right_indent = 0
+                
+            # Align header
+            right_align_cell(toc_table.rows[0].cells[3])
+
+            # Write updated TOC
+            first_division = True
+            current_division = None
+            for division, section, title, page_count in spec_sections:
+                division_name = NMS_DIVISIONS.get(division, "UNKNOWN DIVISION")
+
+                if division != current_division:
+                    if not first_division:
+                        toc_table.add_row().cells  # Add empty row between divisions
+                    division_row = toc_table.add_row().cells
+                    division_row[0].text = f"Division {division}"
+                    division_row[2].text = division_name
+                    division_row[0].paragraphs[0].runs[0].bold = True
+                    division_row[2].paragraphs[0].runs[0].bold = True
+                    current_division = division
+                    first_division = False
+
+                row = toc_table.add_row().cells
+                row[0].text = "Section"
+                row[1].text = f"{division} {section}"
+                row[2].text = title
+                row[3].text = f"1-{page_count}"
+                right_align_cell(row[3])  # Right align the pages cell
+
+            # Add drawings with an empty row above
+            if drawings:
+                toc_table.add_row().cells  # Empty row before drawings
+                drawing_row = toc_table.add_row().cells
+                drawing_row[2].text = "DRAWINGS"
+                drawing_row[2].paragraphs[0].runs[0].bold = True
+
+                for sheet_number, sheet
